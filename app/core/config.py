@@ -20,10 +20,15 @@ class Settings(BaseSettings):
     # CORS
     ALLOWED_ORIGINS: list[str] = ["http://localhost:3000", "http://localhost:5173"]
 
-    # Celery (optional — set USE_CELERY=true to enable)
+    # Celery
     USE_CELERY: bool = False
     CELERY_BROKER_URL: str = "redis://localhost:6379/0"
     CELERY_RESULT_BACKEND: str = "redis://localhost:6379/0"
+    TIMEZONE: str = "Asia/Jakarta"
+
+    # Monitoring (GlitchTip / Sentry)
+    ENVIRONMENT: str = "development"
+    GLITCHTIP_DSN: str | None = None
 
 
 settings = Settings()

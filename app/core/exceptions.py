@@ -1,10 +1,6 @@
-import logging
 from typing import Any, Optional
 
-from fastapi import Request, status
-from fastapi.responses import JSONResponse
-
-logger = logging.getLogger(__name__)
+from fastapi import status
 
 
 class CustomException(Exception):
@@ -53,23 +49,3 @@ class UnprocessableException(CustomException):
 class InternalServerException(CustomException):
     def __init__(self, message: str = "Internal server error", details: Any = None):
         super().__init__(message, status.HTTP_500_INTERNAL_SERVER_ERROR, details)
-
-
-async def custom_exception_handler(request: Request, exc: CustomException):
-    if exc.status_code >= 500:
-        logger.exception(f"{exc.status_code} | {exc.message} | path={request.url.path}")
-    else:
-        logger.warning(f"{exc.status_code} | {exc.message} | path={request.url.path}")
-
-    return JSONResponse(
-        status_code=exc.status_code,
-        content={"code": exc.status_code, "message": exc.message, "details": exc.details},
-    )
-
-
-async def unhandled_exception_handler(request: Request, exc: Exception):
-    logger.exception(f"UnhandledException | path={request.url.path}")
-    return JSONResponse(
-        status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-        content={"code": 500, "message": "Unexpected server error", "details": None},
-    )
