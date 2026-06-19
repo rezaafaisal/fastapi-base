@@ -11,6 +11,7 @@ Starter template untuk proyek FastAPI dengan arsitektur berlapis yang proper. Co
 - **Pydantic v2** + **pydantic-settings** — validasi & konfigurasi
 - **python-jose** + **bcrypt** — JWT auth
 - **Celery** + **Redis** — background jobs (opsional)
+- **Sentry / GlitchTip** — monitoring error (opsional)
 
 ---
 
@@ -18,7 +19,7 @@ Starter template untuk proyek FastAPI dengan arsitektur berlapis yang proper. Co
 
 ```
 fastapi-base/
-├── main.py                          # Entry point
+├── main.py                          # Entry point (thin: setup + router registration)
 ├── requirements.txt
 ├── .env.example
 ├── Dockerfile
@@ -29,12 +30,13 @@ fastapi-base/
 │   └── versions/                    # File migrasi DB
 │
 └── app/
-    ├── main.py                      # FastAPI app factory, middleware, exception handlers
-    │
     ├── core/
     │   ├── config.py                # Settings via pydantic-settings (.env)
     │   ├── security.py              # JWT create/decode, bcrypt hash/verify
-    │   └── exceptions.py            # CustomException hierarchy + global handlers
+    │   ├── exceptions.py            # CustomException hierarchy
+    │   ├── exception_handlers.py    # Global exception handlers + register_exception_handlers()
+    │   ├── lifespan.py              # App startup/shutdown (asynccontextmanager)
+    │   └── monitoring.py            # Sentry/GlitchTip setup (aktif jika GLITCHTIP_DSN di-set)
     │
     ├── db/
     │   └── session.py               # SQLAlchemy engine, SessionLocal, get_db()
@@ -47,7 +49,7 @@ fastapi-base/
     ├── schemas/
     │   ├── response.py              # SuccessResponse[T], ErrorResponse
     │   ├── pagination.py            # PaginatedResponse[T], PaginationMeta
-    │   ├── auth.py                  # Token, TokenRefresh
+    │   ├── auth.py                  # LoginRequest, RegisterRequest, TokenWithUser, TokenRefresh, dll
     │   └── user.py                  # UserCreate, UserUpdate, UserResponse
     │
     ├── enums/
@@ -61,21 +63,30 @@ fastapi-base/
     │   ├── base_service.py          # Generic service layer
     │   └── user_service.py
     │
-    ├── api/v1/
-    │   ├── router.py
-    │   └── endpoints/
-    │       ├── auth.py              # POST /auth/login, POST /auth/refresh
-    │       └── users.py             # CRUD /users/
+    ├── api/
+    │   ├── __init__.py              # Kumpulkan v1 (dan v2, dst)
+    │   └── v1/
+    │       ├── __init__.py          # Kumpulkan auth + semua role, prefix /v1
+    │       ├── auth/                # prefix /auth
+    │       │   ├── login.py         # POST /login
+    │       │   ├── register.py      # POST /register
+    │       │   ├── refresh.py       # POST /refresh
+    │       │   ├── check.py         # POST /check-token
+    │       │   └── verify_email.py  # POST /verify-email
+    │       ├── role_1/              # prefix /role_1
+    │       │   └── feature_1.py
+    │       ├── role_2/              # prefix /role_2
+    │       │   └── feature_1.py
+    │       └── websocket/           # Dimount terpisah di /ws
     │
     ├── dependencies/
     │   ├── db.py                    # DatabaseDep
     │   ├── auth.py                  # CurrentUserDep, RequireSuperuserDep
     │   └── services.py              # UserServiceDep
     │
-    ├── workers/                     # Celery (opsional)
+    ├── jobs/                        # Celery (opsional)
     │   ├── celery_app.py            # Celery factory + beat schedule
-    │   └── tasks/
-    │       └── example_task.py
+    │   └── example_job.py
     │
     └── utils/                       # Helper functions
 ```
@@ -112,11 +123,11 @@ alembic upgrade head
 ```bash
 python main.py
 # atau
-uvicorn app.main:app --reload
+uvicorn main:app --reload
 ```
 
-API tersedia di `http://localhost:8000`
-Swagger UI di `http://localhost:8000/api/v1/openapi.json`
+API tersedia di `http://localhost:8000`  
+Swagger UI di `http://localhost:8000/docs`
 
 ---
 
@@ -138,14 +149,12 @@ docker compose --profile celery up
 
 | Method | Path | Auth | Keterangan |
 |--------|------|------|------------|
+| POST | `/api/v1/auth/register` | — | Daftar user baru |
 | POST | `/api/v1/auth/login` | — | Login, dapat access + refresh token |
 | POST | `/api/v1/auth/refresh` | — | Refresh access token |
-| GET | `/api/v1/users/me` | Bearer | Data user yang login |
-| GET | `/api/v1/users/` | Superuser | List semua user |
-| GET | `/api/v1/users/{id}` | Bearer | Detail user |
-| POST | `/api/v1/users/` | — | Buat user baru |
-| PATCH | `/api/v1/users/{id}` | Bearer | Update user |
-| DELETE | `/api/v1/users/{id}` | Superuser | Hapus user |
+| POST | `/api/v1/auth/check-token` | — | Validasi token |
+| POST | `/api/v1/auth/verify-email` | — | Verifikasi email (stub) |
+| WS | `/ws?token=...` | Bearer | WebSocket echo |
 
 ### Response format
 
@@ -198,9 +207,30 @@ Semua `Depends()` dibungkus sebagai `Annotated` type alias:
 def list_users(
     _: RequireSuperuserDep,
     user_service: UserServiceDep,
-    db: DatabaseDep,
 ):
     ...
+```
+
+---
+
+## Menambah Role Baru
+
+```bash
+mkdir app/api/v1/new_role
+touch app/api/v1/new_role/__init__.py
+touch app/api/v1/new_role/feature_1.py
+```
+
+`app/api/v1/new_role/__init__.py`:
+```python
+from fastapi import APIRouter
+router = APIRouter(prefix="/new_role")
+```
+
+Daftarkan di `app/api/v1/__init__.py`:
+```python
+from app.api.v1.new_role import router as new_role_router
+router.include_router(new_role_router)
 ```
 
 ---
@@ -210,26 +240,17 @@ def list_users(
 Contoh menambah domain `Product`:
 
 ```bash
-# 1. Model
 touch app/models/product.py
-
-# 2. Schema
 touch app/schemas/product.py
-
-# 3. Repository
 touch app/repositories/product_repository.py
-
-# 4. Service
 touch app/services/product_service.py
-
-# 5. Endpoint
-touch app/api/v1/endpoints/products.py
+touch app/api/v1/role_1/products.py
 ```
 
 Kemudian:
 - Daftarkan model di `app/models/__init__.py`
 - Tambah service dep di `app/dependencies/services.py`
-- Daftarkan router di `app/api/v1/router.py`
+- Daftarkan router di `app/api/v1/<role>/__init__.py`
 - Buat migrasi: `alembic revision --autogenerate -m "add products"`
 
 ---
@@ -265,34 +286,21 @@ Operator yang tersedia: `eq` `ne` `gt` `gte` `lt` `lte` `like` `ilike` `in` `not
 
 ## Celery (Background Jobs)
 
-### Setup
-
-```bash
-# 1. Uncomment celery + redis di requirements.txt, lalu install
-pip install celery redis
-
-# 2. Set di .env
-USE_CELERY=true
-CELERY_BROKER_URL=redis://localhost:6379/0
-CELERY_RESULT_BACKEND=redis://localhost:6379/0
-```
-
-### Buat task baru
+### Buat job baru
 
 ```python
-# app/workers/tasks/my_task.py
-from app.workers.celery_app import celery_app
+# app/jobs/my_job.py
+from app.jobs.celery_app import celery_app
 
-@celery_app.task(bind=True, name="my.task", max_retries=3)
+@celery_app.task(bind=True, name="app.jobs.my_job.process", max_retries=3)
 def process_something(self, item_id: int):
-    # logic di sini
     ...
 ```
 
-Daftarkan di `include` list pada `app/workers/celery_app.py`, lalu dispatch:
+Daftarkan di `include` list pada `app/jobs/celery_app.py`, lalu dispatch:
 
 ```python
-from app.workers.tasks.my_task import process_something
+from app.jobs.my_job import process_something
 
 process_something.delay(item_id=1)
 process_something.apply_async(args=[1], countdown=30)
@@ -301,10 +309,10 @@ process_something.apply_async(args=[1], countdown=30)
 ### Jalankan worker
 
 ```bash
-celery -A app.workers.celery_app worker --loglevel=info
+celery -A app.jobs.celery_app worker --loglevel=info
 
 # Dengan beat (periodic tasks)
-celery -A app.workers.celery_app beat --loglevel=info
+celery -A app.jobs.celery_app beat --loglevel=info
 ```
 
 ---
@@ -351,7 +359,10 @@ Test menggunakan SQLite in-memory dengan transaction rollback per test (isolasi 
 | `SECRET_KEY` | — | JWT signing key (wajib diganti) |
 | `ACCESS_TOKEN_EXPIRE_MINUTES` | `30` | |
 | `REFRESH_TOKEN_EXPIRE_DAYS` | `7` | |
-| `ALLOWED_ORIGINS` | `[...]` | CORS origins |
+| `ALLOWED_ORIGINS` | `["http://localhost:3000", ...]` | CORS origins |
 | `USE_CELERY` | `false` | Aktifkan Celery |
-| `CELERY_BROKER_URL` | `redis://...` | |
-| `CELERY_RESULT_BACKEND` | `redis://...` | |
+| `CELERY_BROKER_URL` | `redis://localhost:6379/0` | |
+| `CELERY_RESULT_BACKEND` | `redis://localhost:6379/0` | |
+| `TIMEZONE` | `Asia/Jakarta` | Timezone untuk Celery beat |
+| `ENVIRONMENT` | `development` | Dipakai Sentry/GlitchTip |
+| `GLITCHTIP_DSN` | — | DSN monitoring (opsional) |
